@@ -25,7 +25,11 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Subset
-from transformers import PreTrainedTokenizerFast, TrOCRConfig
+try:
+    from transformers import PreTrainedTokenizerFast, TrOCRConfig
+except ImportError:  # pragma: no cover
+    PreTrainedTokenizerFast = Any  # type: ignore[misc,assignment]
+    TrOCRConfig = None  # type: ignore[misc,assignment]
 import yaml
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -70,6 +74,7 @@ from model import (  # noqa: E402
     TROCR_EOS_ID,
     TROCR_PAD_ID,
     UnifiedHTRModel,
+    load_pretrained_encoder_weights,
     load_trocr_decoder,
 )
 
@@ -243,8 +248,17 @@ def build_model_from_cfg(
     device: torch.device,
     init_path: str = "hatformer-muharaf",
     tiny_decoder_test: bool = False,
+    encoder_init_path: str | None = None,
+    apply_encoder_init: bool = True,
+    skip_backbone_download: bool = False,
 ) -> UnifiedHTRModel:
     mcfg = cfg["model"]
+    use_enc_transfer = bool(apply_encoder_init and encoder_init_path)
+    pretrained_bb = (
+        False
+        if (tiny_decoder_test or use_enc_transfer or skip_backbone_download)
+        else bool(mcfg.get("pretrained_backbone", True))
+    )
     common_kw = dict(
         ctc_vocab_size=ctc_vocab.num_classes,
         use_multiscale=bool(mcfg.get("use_multiscale", True)),
@@ -260,7 +274,7 @@ def build_model_from_cfg(
         context_dropout=float(mcfg.get("context_dropout", 0.10)),
         lambda_ctc=float(mcfg.get("lambda_ctc", 0.30)),
         alpha_script=float(mcfg.get("alpha_script", 0.05)),
-        pretrained_backbone=(False if tiny_decoder_test else bool(mcfg.get("pretrained_backbone", True))),
+        pretrained_backbone=pretrained_bb,
     )
     if tiny_decoder_test:
         dec_cfg = TrOCRConfig(
@@ -284,6 +298,10 @@ def build_model_from_cfg(
     else:
         decoder = load_trocr_decoder(init_path, torch_dtype=torch.float32)
         model = UnifiedHTRModel(decoder=decoder, **common_kw)
+
+    if use_enc_transfer and encoder_init_path is not None:
+        n_loaded, resolved_wf = load_pretrained_encoder_weights(model, encoder_init_path)
+        log(f"[ENCODER INIT] Loaded {n_loaded} encoder tensors from {resolved_wf}")
 
     model = model.float().to(device)
     bad = {str(p.dtype) for p in model.parameters() if p.dtype != torch.float32}
@@ -571,6 +589,7 @@ def save_training_state(
         os.replace(tmp, ckpt_path)
         (out_p / CKPT_META).write_text(
             json.dumps({
+                "task": "unified_htr",
                 "step": st["step"], "stage": st["stage"], "best_val_cer": st["best_val_cer"],
                 "reason": reason, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }),
@@ -857,7 +876,14 @@ def preflight(cfg: dict[str, Any], args: argparse.Namespace, device: torch.devic
     tok = build_tokenizer(cfg.get("tokenizer_path"), tiny_fallback=args.tiny_decoder_test)
     ctc_vocab = CTCCharVocab()
     model = build_model_from_cfg(
-        cfg, ctc_vocab, tok, device, init_path=cfg["_init_path"], tiny_decoder_test=args.tiny_decoder_test
+        cfg,
+        ctc_vocab,
+        tok,
+        device,
+        init_path=cfg["_init_path"],
+        tiny_decoder_test=args.tiny_decoder_test,
+        encoder_init_path=cfg.get("_encoder_init_path"),
+        apply_encoder_init=True,
     )
     d = make_datasets(cfg, tok, ctc_vocab, args.data_dir, ["train", "val"], limit=args.limit or 16)
     tr_ds, va_ds = d["train"], d["val"]
@@ -875,6 +901,64 @@ def preflight(cfg: dict[str, Any], args: argparse.Namespace, device: torch.devic
     log("[PREFLIGHT OK]")
 
 
+def discover_task_resume_ckpt(
+    resume_arg: str,
+    out_dir: Path,
+    task_name: str,
+    ignore_tasks: set[str],
+    extra_skip_dirs: set[str],
+) -> str | None:
+    """Locate highest-step checkpoint matching `task_name` while ignoring other tasks' checkpoints."""
+    if resume_arg == "no":
+        return None
+    if resume_arg != "auto" and resume_arg.endswith(".pt"):
+        return resume_arg if Path(resume_arg).is_file() else None
+    roots = [str(out_dir), "/kaggle/input"] if resume_arg == "auto" else [resume_arg]
+    skip = {"images", "__pycache__", ".git"} | extra_skip_dirs
+    cands: list[tuple[int, int, str]] = []
+    for prio, root in enumerate(roots):
+        if not root or not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root):
+            if dirpath.count(os.sep) - base_depth >= 7:
+                dirnames[:] = []
+            dirnames[:] = [d for d in dirnames if d not in skip]
+            if CKPT_NAME in filenames:
+                meta_p = Path(dirpath) / CKPT_META
+                step_val = -1
+                matches_task = True
+                if meta_p.is_file():
+                    try:
+                        m = json.loads(meta_p.read_text(encoding="utf-8"))
+                        meta_task = m.get("task")
+                        if meta_task in ignore_tasks or (task_name == "muharaf_pretrain" and "stage" in m):
+                            matches_task = False
+                        step_val = int(m.get("step", 0))
+                    except Exception:
+                        pass
+                if matches_task:
+                    cands.append((step_val, -prio, os.path.join(dirpath, CKPT_NAME)))
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    return cands[0][2]
+
+
+def _discover_finetune_resume_ckpt(args: argparse.Namespace, out_dir: Path) -> str | None:
+    """Locate highest-step UnifiedHTR checkpoint while ignoring Phase A Muharaf pretrain ckpts."""
+    extra_skip = {"muharaf_pretrain", "muharaf_pretrain_smoke"}
+    if "smoke" not in out_dir.name:
+        extra_skip.update({"smoke_run", "unified_smoke_run", "unified_v2b_smoke"})
+    return discover_task_resume_ckpt(
+        resume_arg=args.resume,
+        out_dir=out_dir,
+        task_name="unified_htr",
+        ignore_tasks={"muharaf_pretrain"},
+        extra_skip_dirs=extra_skip,
+    )
+
+
 def train(cfg: dict[str, Any], args: argparse.Namespace, device: torch.device) -> bool:
     tcfg = cfg["train"]
     set_seed(int(tcfg["seed"]))
@@ -882,10 +966,19 @@ def train(cfg: dict[str, Any], args: argparse.Namespace, device: torch.device) -
     out_dir.mkdir(parents=True, exist_ok=True)
     use_amp = (tcfg["precision"] == "amp_fp16") and (device.type == "cuda")
 
+    ck = _discover_finetune_resume_ckpt(args, out_dir)
     tok = build_tokenizer(cfg.get("tokenizer_path"), tiny_fallback=args.tiny_decoder_test)
     ctc_vocab = CTCCharVocab()
     model = build_model_from_cfg(
-        cfg, ctc_vocab, tok, device, init_path=cfg["_init_path"], tiny_decoder_test=args.tiny_decoder_test
+        cfg,
+        ctc_vocab,
+        tok,
+        device,
+        init_path=cfg["_init_path"],
+        tiny_decoder_test=args.tiny_decoder_test,
+        encoder_init_path=cfg.get("_encoder_init_path"),
+        apply_encoder_init=(ck is None),
+        skip_backbone_download=(ck is not None),
     )
     ds_map = make_datasets(cfg, tok, ctc_vocab, args.data_dir, ["train", "val"], limit=args.limit or 0)
     tr_ds, va_ds = ds_map["train"], ds_map["val"]
@@ -904,22 +997,14 @@ def train(cfg: dict[str, Any], args: argparse.Namespace, device: torch.device) -
     }
     history = History()
 
-    if args.resume != "no":
-        roots = [str(out_dir), "/kaggle/input"] if args.resume == "auto" else [args.resume]
-        skip = ("images", "__pycache__", ".git") + (() if "smoke" in out_dir.name else ("smoke_run",))
-        ck = (
-            args.resume
-            if (args.resume != "auto" and args.resume.endswith(".pt"))
-            else find_resume_checkpoint(roots, skip_dirs=skip)
-        )
-        if ck:
-            opt, sched = load_training_state(ck, model, tcfg, scaler, st, history)
-            src_best = Path(ck).parent / "best"
-            dst_best = out_dir / "best"
-            if src_best.is_dir() and not dst_best.is_dir():
-                shutil.copytree(src_best, dst_best)
-        else:
-            log(f"[RESUME] No checkpoint found — starting fresh in Stage {init_stage} (step 0).")
+    if ck:
+        opt, sched = load_training_state(ck, model, tcfg, scaler, st, history)
+        src_best = Path(ck).parent / "best"
+        dst_best = out_dir / "best"
+        if src_best.is_dir() and not dst_best.is_dir():
+            shutil.copytree(src_best, dst_best)
+    elif args.resume != "no":
+        log(f"[RESUME] No checkpoint found — starting fresh in Stage {init_stage} (step 0).")
 
     # If checkpoint stopped exactly on stage1_steps boundary while training was not finished, promote now
     if st["stage"] == 1 and st["step"] >= stage1_steps and st["step"] < max_steps:
@@ -1103,6 +1188,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--output-dir", required=True)
     ap.add_argument("--init-path", help="Path/HF ID for TrOCR decoder initialization (default hatformer-muharaf)")
+    ap.add_argument("--encoder-init-path", help="Optional pretrained encoder directory or encoder_weights.pt path")
     ap.add_argument("--tokenizer", help="Path to 50,265-token HATFormer tokenizer.json")
     ap.add_argument("--resume", default="auto")
     ap.add_argument("--max-steps", type=int)
@@ -1163,6 +1249,7 @@ def main() -> int:
     if args.tokenizer:
         cfg["tokenizer_path"] = args.tokenizer
     cfg["_init_path"] = args.init_path or cfg.get("checkpoints", {}).get("muharaf", "hatformer-muharaf")
+    cfg["_encoder_init_path"] = args.encoder_init_path or cfg.get("encoder_init_path") or None
 
     device = pick_device(allow_cpu=args.allow_cpu)
     if args.preflight:

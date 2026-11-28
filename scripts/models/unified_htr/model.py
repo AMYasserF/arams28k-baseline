@@ -22,7 +22,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import TrOCRConfig, TrOCRForCausalLM
+
+try:
+    from transformers import TrOCRConfig, TrOCRForCausalLM
+except ImportError:  # pragma: no cover
+    TrOCRConfig = None  # type: ignore[misc,assignment]
+    TrOCRForCausalLM = None  # type: ignore[misc,assignment]
 
 try:
     from transformers import DynamicCache, EncoderDecoderCache
@@ -383,6 +388,7 @@ class UnifiedHTRModel(nn.Module):
         use_film: bool = True,
         use_ctc: bool = True,
         use_script_loss: bool = True,
+        encoder_only: bool = False,
         film_dropout: float = 0.2,
         spec_aug_prob: float = 0.0,
         spec_aug_num_masks: int = 2,
@@ -403,6 +409,7 @@ class UnifiedHTRModel(nn.Module):
         self.use_multiscale = bool(use_multiscale)
         self.use_film = bool(use_film)
         self.use_ctc = bool(use_ctc)
+        self.encoder_only = bool(encoder_only)
         self.use_script_loss = bool(use_script_loss) and self.use_film
         self.film_dropout = float(film_dropout)
         self.spec_aug_prob = float(spec_aug_prob)
@@ -459,15 +466,21 @@ class UnifiedHTRModel(nn.Module):
         if self.use_ctc:
             self.ctc_head = nn.Linear(HATFORMER_ENC_DIM, self.ctc_vocab_size)
 
-        # 7. Standalone TrOCRForCausalLM Decoder
-        if decoder is not None:
+        # 7. Standalone TrOCRForCausalLM Decoder (skipped in encoder_only CTC pretraining)
+        if self.encoder_only:
+            self.decoder = None
+        elif decoder is not None:
             self.decoder = decoder
         else:
+            if TrOCRForCausalLM is None:
+                raise ImportError("transformers is required when encoder_only=False.")
             dcfg = decoder_config or default_hatformer_decoder_config()
             self.decoder = TrOCRForCausalLM(dcfg)
         self._enforce_decoder_special_ids()
 
     def _enforce_decoder_special_ids(self) -> None:
+        if self.decoder is None:
+            return
         self.decoder.config.is_decoder = True
         self.decoder.config.add_cross_attention = True
         self.decoder.config.bos_token_id = TROCR_BOS_ID
@@ -491,6 +504,8 @@ class UnifiedHTRModel(nn.Module):
 
     def set_decoder_frozen(self, frozen: bool) -> None:
         """Freeze (Stage 1) or unfreeze (Stage 2) all TrOCR decoder parameters."""
+        if self.decoder is None:
+            return
         for p in self.decoder.parameters():
             p.requires_grad = not frozen
 
@@ -717,12 +732,12 @@ class UnifiedHTRModel(nn.Module):
         pixel_values: torch.Tensor,
         encoder_attention_mask: torch.Tensor,
         enc_lengths: torch.Tensor,
-        decoder_labels: torch.Tensor,
+        decoder_labels: torch.Tensor | None = None,
         ctc_targets: torch.Tensor | None = None,
         ctc_target_lengths: torch.Tensor | None = None,
         script_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor | None]:
-        """Compute joint CE + Aux-CTC + Aux-Script loss."""
+        """Compute joint CE + Aux-CTC + Aux-Script loss (or CTC-only when encoder_only=True)."""
         enc = self.encode(pixel_values, encoder_attention_mask, enc_lengths)
         enc_features = enc["enc_features"]
         aligned_mask = self._ensure_cross_attn_mask(enc_features, enc["encoder_attention_mask"])
@@ -730,33 +745,36 @@ class UnifiedHTRModel(nn.Module):
         ctc_logits = enc["ctc_logits"]
         script_logits = enc["script_logits"]
 
-        dec_input_ids = shift_tokens_right(
-            decoder_labels, pad_token_id=TROCR_PAD_ID, decoder_start_token_id=TROCR_BOS_ID
-        )
-        dec_input_ids = self._apply_context_dropout(dec_input_ids)
-        dec_attn_mask = (dec_input_ids != TROCR_PAD_ID).long()
-
-        use_smoothing = self.label_smoothing > 0.0
-        dec_out = self.decoder(
-            input_ids=dec_input_ids,
-            attention_mask=dec_attn_mask,
-            encoder_hidden_states=enc_features,
-            encoder_attention_mask=aligned_mask,
-            labels=(None if use_smoothing else decoder_labels),
-            use_cache=False,
-        )
-        if use_smoothing:
-            logits = dec_out.logits.float()
-            loss_ce = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
-                decoder_labels.reshape(-1),
-                ignore_index=-100,
-                label_smoothing=self.label_smoothing,
+        zero = enc_features.new_zeros(())
+        if self.decoder is not None and decoder_labels is not None:
+            dec_input_ids = shift_tokens_right(
+                decoder_labels, pad_token_id=TROCR_PAD_ID, decoder_start_token_id=TROCR_BOS_ID
             )
-        else:
-            loss_ce = dec_out.loss
+            dec_input_ids = self._apply_context_dropout(dec_input_ids)
+            dec_attn_mask = (dec_input_ids != TROCR_PAD_ID).long()
 
-        zero = loss_ce.new_zeros(())
+            use_smoothing = self.label_smoothing > 0.0
+            dec_out = self.decoder(
+                input_ids=dec_input_ids,
+                attention_mask=dec_attn_mask,
+                encoder_hidden_states=enc_features,
+                encoder_attention_mask=aligned_mask,
+                labels=(None if use_smoothing else decoder_labels),
+                use_cache=False,
+            )
+            if use_smoothing:
+                logits = dec_out.logits.float()
+                loss_ce = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    decoder_labels.reshape(-1),
+                    ignore_index=-100,
+                    label_smoothing=self.label_smoothing,
+                )
+            else:
+                loss_ce = dec_out.loss
+        else:
+            loss_ce = zero
+
         if self.use_ctc and ctc_logits is not None and ctc_targets is not None and ctc_target_lengths is not None:
             loss_ctc = self._compute_ctc_loss(ctc_logits, ctc_targets, aligned_lengths, ctc_target_lengths)
             eff_lambda = self.lambda_ctc
@@ -771,7 +789,10 @@ class UnifiedHTRModel(nn.Module):
             loss_script = zero
             eff_alpha = 0.0
 
-        total_loss = (1.0 - eff_lambda) * loss_ce + eff_lambda * loss_ctc + eff_alpha * loss_script
+        if self.decoder is None or decoder_labels is None:
+            total_loss = loss_ctc + eff_alpha * loss_script
+        else:
+            total_loss = (1.0 - eff_lambda) * loss_ce + eff_lambda * loss_ctc + eff_alpha * loss_script
         return {
             "loss": total_loss,
             "loss_ce": loss_ce,
@@ -780,7 +801,27 @@ class UnifiedHTRModel(nn.Module):
             "ctc_logits": ctc_logits,
             "script_logits": script_logits,
             "enc_features": enc_features,
+            "enc_lengths": aligned_lengths,
+            "encoder_attention_mask": aligned_mask,
         }
+
+    @torch.no_grad()
+    def ctc_decode_greedy(
+        self,
+        ctc_logits: torch.Tensor | None,
+        enc_lengths: torch.Tensor,
+        ctc_vocab: Any | None,
+        batch_size: int | None = None,
+    ) -> list[str]:
+        """Greedy-decode CTC logits masked to each line's valid encoder length."""
+        if ctc_logits is None or ctc_vocab is None:
+            n = int(enc_lengths.shape[0]) if batch_size is None else int(batch_size)
+            return ["" for _ in range(n)]
+        pred_ids = ctc_logits.argmax(dim=-1).cpu()
+        return [
+            ctc_vocab.decode_greedy(pred_ids[i, : int(enc_lengths[i].item())].tolist())
+            for i in range(pred_ids.shape[0])
+        ]
 
     @torch.no_grad()
     def generate(
@@ -796,6 +837,8 @@ class UnifiedHTRModel(nn.Module):
         **gen_kwargs: Any,
     ) -> list[str] | tuple[list[str], list[str]]:
         """Generate decoded Arabic strings (and optional CTC greedy strings)."""
+        if self.decoder is None:
+            raise RuntimeError("UnifiedHTRModel.generate() requires decoder weights (encoder_only=False).")
         was_training = self.training
         self.eval()
         enc = self.encode(pixel_values, encoder_attention_mask, enc_lengths)
@@ -830,16 +873,107 @@ class UnifiedHTRModel(nn.Module):
                 self.train()
             return dec_texts
 
-        ctc_texts: list[str] = []
-        ctc_logits = enc["ctc_logits"]
-        if ctc_logits is not None and ctc_vocab is not None:
-            pred_ids = ctc_logits.argmax(dim=-1).cpu()
-            for i in range(pred_ids.shape[0]):
-                t_i = int(aligned_lengths[i].item())
-                ctc_texts.append(ctc_vocab.decode_greedy(pred_ids[i, :t_i].tolist()))
-        else:
-            ctc_texts = ["" for _ in dec_texts]
-
+        ctc_texts = self.ctc_decode_greedy(
+            enc["ctc_logits"], aligned_lengths, ctc_vocab, batch_size=len(dec_texts)
+        )
         if was_training:
             self.train()
         return dec_texts, ctc_texts
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Encoder Weight Export & Cross-Dataset Transfer Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+ENCODER_TRANSFER_PREFIXES: tuple[str, ...] = (
+    "backbone.",
+    "s2_down.",
+    "ms_fuse.",
+    "vert_attn.",
+    "film.",
+    "seq_lstm.",
+    "enc_norm.",
+    "enc_proj.",
+)
+
+
+def is_transferable_encoder_key(key: str) -> bool:
+    """Return True strictly for encoder backbone/FiLM/BiLSTM weights, excluding heads & decoder."""
+    if key.startswith("ctc_head.") or key.startswith("decoder.") or "script_head" in key:
+        return False
+    return key.startswith(ENCODER_TRANSFER_PREFIXES)
+
+
+def extract_transferable_encoder_state_dict(model: UnifiedHTRModel) -> dict[str, torch.Tensor]:
+    """Extract CPU-cloned transferable encoder weights (excluding ctc_head, script_head, decoder)."""
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in model.state_dict().items()
+        if is_transferable_encoder_key(k)
+    }
+
+
+def _resolve_encoder_weights_file(encoder_init_path: str | Path) -> Path:
+    p = Path(encoder_init_path)
+    if p.is_file():
+        return p
+    if p.is_dir():
+        cand = p / "encoder_weights.pt"
+        if cand.is_file():
+            return cand
+        for sub in ("best_encoder/encoder_weights.pt", "best/unified_model.pt", "unified_model.pt"):
+            sc = p / sub
+            if sc.is_file():
+                return sc
+    raise FileNotFoundError(
+        f"Could not locate encoder_weights.pt at '{encoder_init_path}'."
+    )
+
+
+def load_pretrained_encoder_weights(
+    model: UnifiedHTRModel,
+    encoder_init_path: str | Path,
+) -> tuple[int, Path]:
+    """Load & strictly verify 100% of transferable encoder weights into UnifiedHTRModel."""
+    weights_file = _resolve_encoder_weights_file(encoder_init_path)
+    payload = torch.load(weights_file, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict) and any(k in payload for k in ("state_dict", "encoder_state_dict", "model_state")):
+        raw_sd = payload.get("state_dict") or payload.get("encoder_state_dict") or payload.get("model_state")
+    elif isinstance(payload, dict):
+        raw_sd = payload
+    else:
+        raise ValueError(f"Unsupported encoder weights object in {weights_file}: {type(payload)}")
+
+    expected = extract_transferable_encoder_state_dict(model)
+    filtered = {k: v for k, v in raw_sd.items() if is_transferable_encoder_key(k)}
+
+    missing = sorted(set(expected.keys()) - set(filtered.keys()))
+    if missing:
+        raise RuntimeError(
+            f"Pretrained encoder checkpoint '{weights_file}' is missing {len(missing)} expected encoder keys "
+            f"(first 10: {missing[:10]})"
+        )
+    extra = sorted(set(filtered.keys()) - set(expected.keys()))
+    if extra:
+        raise RuntimeError(
+            f"Pretrained encoder checkpoint '{weights_file}' has {len(extra)} incompatible encoder keys "
+            f"(first 10: {extra[:10]})"
+        )
+    shape_mismatches = [
+        (k, tuple(filtered[k].shape), tuple(expected[k].shape))
+        for k in sorted(expected.keys())
+        if tuple(filtered[k].shape) != tuple(expected[k].shape)
+    ]
+    if shape_mismatches:
+        raise RuntimeError(
+            f"Encoder shape mismatch loading '{weights_file}' (first 5): {shape_mismatches[:5]}"
+        )
+
+    missing_load, unexpected_load = model.load_state_dict(filtered, strict=False)
+    bad_missing = [k for k in missing_load if is_transferable_encoder_key(k)]
+    if bad_missing or unexpected_load:
+        raise RuntimeError(
+            f"Unexpected load_state_dict mismatch on '{weights_file}': "
+            f"missing_encoder={bad_missing}, unexpected={unexpected_load}"
+        )
+    return len(filtered), weights_file
