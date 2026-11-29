@@ -1,0 +1,14 @@
+{
+  "split": "val",
+  "lines": 1486,
+  "num_beams": 6,
+  "length_penalty": 0.0,
+  "wall_sec": 73.007,
+  "ctc_only_lines_per_sec": 144.593,
+  "ctc_only_ms_per_line": 6.916,
+  "beam_decode_only_ms_per_line": 40.861,
+  "ctc_rescore_overhead_ms_per_line": 0.496,
+  "full_beams_lines_per_sec": 20.715,
+  "full_beams_ms_per_line": 48.273,
+  "beam_peak_vram_mb": 8300.54
+}

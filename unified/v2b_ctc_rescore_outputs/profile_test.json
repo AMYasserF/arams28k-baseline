@@ -1,0 +1,21 @@
+{
+  "split": "test",
+  "lines": 6744,
+  "num_beams": 6,
+  "length_penalty": 0.0,
+  "wall_sec": 312.488,
+  "ctc_only_lines_per_sec": 362.436,
+  "ctc_only_ms_per_line": 2.759,
+  "beam_decode_only_ms_per_line": 42.929,
+  "ctc_rescore_overhead_ms_per_line": 0.488,
+  "full_beams_lines_per_sec": 21.656,
+  "full_beams_ms_per_line": 46.176,
+  "beam_peak_vram_mb": 8919.38,
+  "profile_subset_lines": 256.0,
+  "ctc_only_isolated_lines_per_sec": 191.792,
+  "ctc_only_isolated_ms_per_line": 5.214,
+  "ctc_only_peak_vram_mb": 1428.18,
+  "greedy_beams1_lines_per_sec": 59.012,
+  "greedy_beams1_ms_per_line": 16.946,
+  "greedy_beams1_peak_vram_mb": 2040.45
+}

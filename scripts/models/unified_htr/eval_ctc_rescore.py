@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reviewer-Proof Zero-Retrain Joint CTC-Attention N-Best Beam Rescoring + Efficiency Profiler.
 
-Uses ONE fixed scalar knob `lambda` with zero multi-knob tuning:
-    Score(y) = (1 - lambda) * att_score(y) + lambda * (log P_ctc(y | x) / max(1, len_char(y)))
+Uses ONE fixed scalar knob `lambda` with matched Sum-to-Sum sequence log-likelihoods:
+    Score(y) = (1 - lambda) * att_score(y) + lambda * log P_ctc(y | x)
 
 Reports two operating points on official AraMS-28k test (6,744 lines):
   1. Zero-Tuning Default (`lambda = 0.30`): mirrors the 0.7 CE + 0.3 CTC training loss ratio.
@@ -190,8 +190,11 @@ def export_unified_predictions(
     return summary
 
 
-LAMBDA_GRID: tuple[float, ...] = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50)
+LAMBDA_GRID: tuple[float, ...] = (
+    0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.70, 0.80,
+)
 ZERO_TUNE_LAMBDA: float = 0.30
+SCORING_MODE: str = "sum_to_sum"
 INVALID_CTC_SCORE: float = -1e4
 EARLY_EXIT_TAUS: tuple[float, ...] = (0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.92, 0.95, 0.97, 0.99, 1.01)
 
@@ -681,8 +684,50 @@ def load_cached_nbest(cache_path: Path, profile_path: Path) -> tuple[list[dict[s
 # 1-Scalar Rescoring, Oracle, and Offline CTC-Confidence Early-Exit Analysis
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _candidate_ctc_logp(c: dict[str, Any]) -> float:
+    """Return exact sequence-level ctc_logp with INVALID_CTC_SCORE guard & legacy cache fallback."""
+    if not bool(c.get("ctc_valid", True)):
+        return INVALID_CTC_SCORE
+    if "ctc_logp" in c and c["ctc_logp"] is not None:
+        val = float(c["ctc_logp"])
+        return val if math.isfinite(val) else INVALID_CTC_SCORE
+    per_char = float(c.get("ctc_logp_per_char", INVALID_CTC_SCORE))
+    if (not math.isfinite(per_char)) or per_char <= INVALID_CTC_SCORE * 0.5:
+        return INVALID_CTC_SCORE
+    return per_char * max(1, int(c.get("char_len", 1)))
+
+
+def compute_scale_check(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute median att_score, ctc_logp, and ctc_logp_per_char across valid candidates."""
+    att_vals: list[float] = []
+    ctc_sum_vals: list[float] = []
+    ctc_pc_vals: list[float] = []
+    for rec in records:
+        for c in rec.get("candidates", []):
+            if not bool(c.get("ctc_valid", False)):
+                continue
+            att_vals.append(float(c["att_score"]))
+            ctc_sum = _candidate_ctc_logp(c)
+            ctc_sum_vals.append(ctc_sum)
+            ctc_pc = float(c.get("ctc_logp_per_char", ctc_sum / max(1, int(c.get("char_len", 1)))))
+            ctc_pc_vals.append(ctc_pc)
+    if not att_vals:
+        return {
+            "valid_candidates": 0,
+            "median_att_score": None,
+            "median_ctc_logp": None,
+            "median_ctc_logp_per_char": None,
+        }
+    return {
+        "valid_candidates": len(att_vals),
+        "median_att_score": round(float(np.median(att_vals)), 4),
+        "median_ctc_logp": round(float(np.median(ctc_sum_vals)), 4),
+        "median_ctc_logp_per_char": round(float(np.median(ctc_pc_vals)), 4),
+    }
+
+
 def rescore_predictions(records: list[dict[str, Any]], lam: float) -> list[str]:
-    """Select best candidate per line under Score(y) = (1 - lam) * att_score + lam * ctc_logp_per_char."""
+    """Select best candidate per line under matched Sum-to-Sum: (1 - lam) * att_score + lam * ctc_logp."""
     w_att = 1.0 - float(lam)
     w_ctc = float(lam)
     preds: list[str] = []
@@ -693,7 +738,7 @@ def rescore_predictions(records: list[dict[str, Any]], lam: float) -> list[str]:
             continue
         best = max(
             cands,
-            key=lambda c: (w_att * float(c["att_score"]) + w_ctc * float(c["ctc_logp_per_char"]), -int(c["rank"])),
+            key=lambda c: (w_att * float(c["att_score"]) + w_ctc * _candidate_ctc_logp(c), -int(c["rank"])),
         )
         preds.append(norm_text(best["text"]))
     return preds
@@ -875,7 +920,7 @@ def parse_args() -> argparse.Namespace:
         description="Zero-Retrain Joint CTC-Attention N-Best Beam Rescoring + Efficiency Profiler."
     )
     ap.add_argument("--checkpoint", default=None, help="Path to saved UnifiedHTR checkpoint dir (e.g. best/)")
-    ap.add_argument("--data-dir", required=True, help="Path to official AraMS-28k-HTR directory")
+    ap.add_argument("--data-dir", default=None, help="Path to official AraMS-28k-HTR directory (optional with --reuse-cache)")
     ap.add_argument("--output-dir", required=True, help="Output folder for caches, CSVs, and eval_summary.json")
     ap.add_argument("--tokenizer", default=None, help="Optional override path to tokenizer.json")
     ap.add_argument("--num-beams", type=int, default=6, help="Number of beams K to generate and rescore (default 6)")
@@ -904,10 +949,24 @@ def main() -> int:
     test_prof_path = out_dir / "profile_test.json"
 
     ckpt_label = str(args.checkpoint or "cached_or_tiny")
+    eff_num_beams = int(args.num_beams)
+    eff_length_penalty = float(args.length_penalty)
     if args.reuse_cache and val_cache.is_file() and test_cache.is_file():
         val_recs, val_prof = load_cached_nbest(val_cache, val_prof_path)
         test_recs, test_prof = load_cached_nbest(test_cache, test_prof_path)
+        if "num_beams" in test_prof:
+            eff_num_beams = int(test_prof["num_beams"])
+        if "length_penalty" in test_prof:
+            eff_length_penalty = float(test_prof["length_penalty"])
+        prev_rep = out_dir / "rescore_report.json"
+        if args.checkpoint is None and prev_rep.is_file():
+            try:
+                ckpt_label = str(json.loads(prev_rep.read_text(encoding="utf-8")).get("checkpoint", ckpt_label))
+            except Exception:
+                pass
     else:
+        if not args.data_dir:
+            raise ValueError("--data-dir is required unless --reuse-cache finds both nbest_val.jsonl and nbest_test.jsonl.")
         from train_unified import pick_device
 
         device = pick_device(allow_cpu=args.allow_cpu)
@@ -941,8 +1000,15 @@ def main() -> int:
                 profile_greedy=bool(args.profile_greedy), profile_max_lines=int(args.profile_max_lines),
             )
 
-    # ── 1. 1D Validation Sensitivity Sweep (Single Scalar Knob `lambda`) ──
-    log("\n=== 1D VALIDATION SENSITIVITY TABLE (Strict 1-Knob Rescoring) ===")
+    # ── 1. Scale Check + 1D Validation Sensitivity Sweep (Single Scalar Knob `lambda`) ──
+    val_scale = compute_scale_check(val_recs)
+    log(
+        f"\n[SCALE CHECK on val] valid_cands={val_scale['valid_candidates']} "
+        f"| median att_score={val_scale['median_att_score']} "
+        f"| median ctc_logp={val_scale['median_ctc_logp']} "
+        f"| median ctc_logp_per_char={val_scale['median_ctc_logp_per_char']}"
+    )
+    log("=== 1D VALIDATION SENSITIVITY TABLE (Strict 1-Knob Sum-to-Sum Rescoring) ===")
     log(f"{'lambda':>8} | {'Strict CER':>10} | {'Ortho CER':>10} | {'Corpus WER':>10} | {'Cat (>50%)':>10}")
     log("-" * 60)
     val_sweep: list[dict[str, Any]] = []
@@ -980,10 +1046,10 @@ def main() -> int:
     m_oracle = evaluate_predictions_on_records(test_recs, preds_oracle)
 
     test_comparison = [
-        {"system": f"Attention-only (top-1 of {args.num_beams} beams, lambda=0.00)", "lambda": 0.0, **m_att["overall"]},
+        {"system": f"Attention-only (top-1 of {eff_num_beams} beams, lambda=0.00)", "lambda": 0.0, **m_att["overall"]},
         {"system": f"Joint CTC-Attention — Zero-Tuning (lambda={ZERO_TUNE_LAMBDA:.2f})", "lambda": ZERO_TUNE_LAMBDA, **m_zero["overall"]},
         {"system": f"Joint CTC-Attention — Val-Tuned (lambda*={best_lam:.2f})", "lambda": best_lam, **m_tuned["overall"]},
-        {"system": f"N-Best Oracle Ceiling (diagnostic, K={args.num_beams})", "lambda": None, **m_oracle["overall"]},
+        {"system": f"N-Best Oracle Ceiling (diagnostic, K={eff_num_beams})", "lambda": None, **m_oracle["overall"]},
     ]
 
     log("\n=== OFFICIAL TEST COMPARISON (N=%d) ===" % len(test_recs))
@@ -1021,6 +1087,8 @@ def main() -> int:
 
     # ── 4. Standard Per-Book CSVs & Enriched eval_summary.json Exports ──
     shared_extra = {
+        "scoring_mode": SCORING_MODE,
+        "val_scale_check": val_scale,
         "val_sensitivity_sweep": val_sweep,
         "val_selected_lambda": best_lam,
         "zero_tune_lambda": ZERO_TUNE_LAMBDA,
@@ -1034,7 +1102,7 @@ def main() -> int:
         preds_zero,
         m_zero,
         split="test",
-        num_beams=args.num_beams,
+        num_beams=eff_num_beams,
         ckpt_label=ckpt_label,
         extra_summary={"rescore_lambda": ZERO_TUNE_LAMBDA, "operating_point": "zero_tuning_default", **shared_extra},
     )
@@ -1044,7 +1112,7 @@ def main() -> int:
         preds_tuned,
         m_tuned,
         split="test",
-        num_beams=args.num_beams,
+        num_beams=eff_num_beams,
         ckpt_label=ckpt_label,
         extra_summary={"rescore_lambda": best_lam, "operating_point": "single_scalar_val_selected", **shared_extra},
     )
@@ -1054,8 +1122,9 @@ def main() -> int:
         json.dumps(
             {
                 "checkpoint": ckpt_label,
-                "num_beams": int(args.num_beams),
-                "length_penalty": float(args.length_penalty),
+                "scoring_mode": SCORING_MODE,
+                "num_beams": eff_num_beams,
+                "length_penalty": eff_length_penalty,
                 "val_lines": len(val_recs),
                 "test_lines": len(test_recs),
                 **shared_extra,
